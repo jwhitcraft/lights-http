@@ -91,7 +91,7 @@ docker-build-amd64: ## Build Docker image for linux/amd64
 docker-run: ## Run Docker container
 	@echo "Running Docker container..."
 	@docker run -p 8080:8080 \
-		-e HOSTNAME=0.0.0.0 \
+		-e BIND_HOST=0.0.0.0 \
 		-e PORT=8080 \
 		-e BEARER_TOKEN=your-token \
 		-e GO_ENV=development \

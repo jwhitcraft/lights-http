@@ -88,7 +88,7 @@ curl -X GET http://localhost:9090/metrics
 
 Set the following environment variables:
 
-- `HOSTNAME` (default: 0.0.0.0)
+- `BIND_HOST` (default: 0.0.0.0): interface to bind to. Falls back to `HOSTNAME` for backward compatibility, but Docker sets `HOSTNAME` to the container ID, so prefer `BIND_HOST`
 - `PORT` (default: 8080)
 - `METRICS_PORT` (default: 9090)
 - `BEARER_TOKEN` (required)
@@ -192,7 +192,7 @@ If the container can't discover devices on your local network (e.g., Govee light
 1. **Host networking mode** (experimental on macOS):
    ```bash
    docker run --network host \
-     -e HOSTNAME=0.0.0.0 \
+     -e BIND_HOST=0.0.0.0 \
      -e PORT=8080 \
      -e BEARER_TOKEN=your-secret-token \
      -e GO_ENV=production \
@@ -203,7 +203,7 @@ If the container can't discover devices on your local network (e.g., Govee light
    ```bash
    docker run --privileged \
      -p 8080:8080 \
-     -e HOSTNAME=0.0.0.0 \
+     -e BIND_HOST=0.0.0.0 \
      -e PORT=8080 \
      -e BEARER_TOKEN=your-secret-token \
      -e GO_ENV=production \

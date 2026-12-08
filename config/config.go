@@ -35,7 +35,11 @@ func Load() (*Config, error) {
 		_ = godotenv.Load()
 	}
 
-	host := os.Getenv("HOSTNAME")
+	// BIND_HOST is preferred: Docker sets HOSTNAME to the container ID by default.
+	host := os.Getenv("BIND_HOST")
+	if host == "" {
+		host = os.Getenv("HOSTNAME")
+	}
 	if host == "" {
 		host = "0.0.0.0"
 	}
