@@ -1,12 +1,11 @@
 module github.com/jwhitcraft/lights-http
 
-go 1.25.5
-
-require github.com/swrm-io/go-vee v0.0.0-20251216170131-8025e642ad03
+go 1.27.4
 
 require (
 	github.com/joho/godotenv v1.5.1
 	github.com/prometheus/client_golang v1.23.2
+	github.com/swrm-io/go-vee v0.0.0-20251216170131-8025e642ad03
 )
 
 require (
