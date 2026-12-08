@@ -1,0 +1,9 @@
+.git
+.env
+.env.*
+!.env.sample
+bin/
+*.log
+unraid-icon.png
+unraid-template.xml
+README.md
