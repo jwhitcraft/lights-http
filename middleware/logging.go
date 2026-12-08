@@ -23,6 +23,19 @@ import (
 	"time"
 )
 
+type requestIDKey struct{}
+
+// WithRequestID returns a context carrying the request ID.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
+// RequestIDFrom returns the request ID stored in ctx, or "" if none.
+func RequestIDFrom(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
 type LoggingMiddleware struct {
 	Logger *slog.Logger
 }
@@ -33,7 +46,7 @@ func (m *LoggingMiddleware) Middleware(next http.Handler) http.Handler {
 
 		// Generate request ID
 		requestID := generateRequestID()
-		ctx := context.WithValue(r.Context(), "requestID", requestID)
+		ctx := WithRequestID(r.Context(), requestID)
 		r = r.WithContext(ctx)
 
 		// Set request ID in response header

@@ -20,9 +20,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/jwhitcraft/lights-http/metrics"
+	"github.com/jwhitcraft/lights-http/middleware"
 	govee "github.com/swrm-io/go-vee"
 )
 
@@ -30,6 +32,9 @@ import (
 type ControllerInterface interface {
 	Devices() []*govee.Device
 }
+
+// maxBodyBytes caps JSON request bodies; every payload here is tiny.
+const maxBodyBytes = 1 << 10
 
 type LightsHandler struct {
 	Controller ControllerInterface
@@ -39,7 +44,10 @@ type LightsHandler struct {
 // parseAndValidateJSON parses JSON from request body and validates it
 func (h *LightsHandler) parseAndValidateJSON(w http.ResponseWriter, r *http.Request, v interface{}, operationName string) bool {
 	requestID := getRequestID(r.Context())
-	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
 		h.Logger.Error(fmt.Sprintf("Invalid JSON in %s request", operationName),
 			"requestID", requestID,
 			"error", err)
@@ -71,22 +79,28 @@ func (h *LightsHandler) executeLightOperation(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	result := "success"
 	if !success {
-		result = "error"
-		w.WriteHeader(http.StatusInternalServerError)
-		json.NewEncoder(w).Encode(map[string]string{"error": fmt.Sprintf("failed to %s some lights", operationName)})
+		metrics.LightOperationsTotal.WithLabelValues(operationName, "error").Inc()
+		h.writeJSON(w, r, http.StatusInternalServerError, map[string]string{"error": fmt.Sprintf("failed to %s some lights", operationName)})
 		return
 	}
 
-	metrics.LightOperationsTotal.WithLabelValues(operationName, result).Inc()
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(map[string]string{"status": successMessage})
+	metrics.LightOperationsTotal.WithLabelValues(operationName, "success").Inc()
+	h.writeJSON(w, r, http.StatusOK, map[string]string{"status": successMessage})
+}
+
+// writeJSON writes v as a JSON response with the given status code.
+func (h *LightsHandler) writeJSON(w http.ResponseWriter, r *http.Request, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		h.Logger.Error("Failed to encode response", "requestID", getRequestID(r.Context()), "error", err)
+	}
 }
 
 // getRequestID safely extracts request ID from context
 func getRequestID(ctx context.Context) string {
-	if reqID, ok := ctx.Value("requestID").(string); ok {
+	if reqID := middleware.RequestIDFrom(ctx); reqID != "" {
 		return reqID
 	}
 	return "unknown"
@@ -212,27 +226,48 @@ func (h *LightsHandler) Status(w http.ResponseWriter, r *http.Request) {
 	requestID := getRequestID(r.Context())
 	h.Logger.Info("Getting lights status", "requestID", requestID)
 
-	var statuses []map[string]interface{}
-	for _, device := range h.Controller.Devices() {
-		err := device.RequestStatus()
-		if err != nil {
-			h.Logger.Error("Failed to request status", "device", device.DeviceID(), "requestID", requestID, "error", err)
-			continue
-		}
-		color := device.Color()
-		status := map[string]interface{}{
-			"deviceID":   device.DeviceID(),
-			"onOff":      device.Active(),
-			"brightness": int(device.Brightness()),
-			"color": map[string]int{
-				"r": int(color.R),
-				"g": int(color.G),
-				"b": int(color.B),
-			},
-			"colortemp": device.ColorKelvin().String(),
-		}
-		statuses = append(statuses, status)
+	devices := h.Controller.Devices()
+	results := make([]map[string]any, len(devices))
+
+	// Query devices concurrently; each status request can block for seconds.
+	var wg sync.WaitGroup
+	for i, device := range devices {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := device.RequestStatus(); err != nil {
+				h.Logger.Error("Failed to request status", "device", device.DeviceID(), "requestID", requestID, "error", err)
+				return
+			}
+			color := device.Color()
+			results[i] = map[string]any{
+				"deviceID":   device.DeviceID(),
+				"onOff":      uint(device.State()) == 1,
+				"brightness": int(device.Brightness()),
+				"color": map[string]int{
+					"r": int(color.R),
+					"g": int(color.G),
+					"b": int(color.B),
+				},
+				"colortemp": device.ColorKelvin().String(),
+			}
+		}()
 	}
-	w.WriteHeader(http.StatusOK)
-	json.NewEncoder(w).Encode(statuses)
+
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-r.Context().Done():
+		h.Logger.Warn("Status request cancelled", "requestID", requestID)
+		return
+	}
+
+	statuses := make([]map[string]any, 0, len(results))
+	for _, st := range results {
+		if st != nil {
+			statuses = append(statuses, st)
+		}
+	}
+	h.writeJSON(w, r, http.StatusOK, statuses)
 }
