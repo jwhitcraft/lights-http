@@ -26,6 +26,8 @@ type HealthHandler struct {
 	Controller ControllerInterface
 	Logger     *slog.Logger
 	StartTime  time.Time
+	// StartError, if set, reports a fatal controller start failure (nil when healthy).
+	StartError func() error
 }
 
 type HealthStatus struct {
@@ -47,7 +49,12 @@ func (h *HealthHandler) Health(w http.ResponseWriter, r *http.Request) {
 	checks := make(map[string]Check)
 
 	// Check controller and device connectivity
-	if h.Controller != nil {
+	if h.StartError != nil && h.StartError() != nil {
+		checks["controller"] = Check{
+			Status: "error",
+			Detail: "Controller failed to start: " + h.StartError().Error(),
+		}
+	} else if h.Controller != nil {
 		devices := h.Controller.Devices()
 		if len(devices) > 0 {
 			checks["controller"] = Check{
@@ -102,6 +109,12 @@ func (h *HealthHandler) Health(w http.ResponseWriter, r *http.Request) {
 		h.Logger.Error("Failed to encode health response",
 			"requestID", requestID,
 			"error", err)
-		http.Error(w, "Internal server error", http.StatusInternalServerError)
 	}
+}
+
+// Live is a liveness probe: it reports only that the process is serving requests.
+func (h *HealthHandler) Live(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))
 }

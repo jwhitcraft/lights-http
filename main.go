@@ -15,10 +15,16 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/jwhitcraft/lights-http/config"
@@ -28,17 +34,50 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
-type statusRecorder struct {
+const errorRedirectURL = "https://xkcd.com/random/"
+
+// redirectWriter turns 401/404 responses into a redirect. It intercepts the
+// status before it is sent and discards the error body that follows.
+type redirectWriter struct {
 	http.ResponseWriter
-	status int
+	r          *http.Request
+	redirected bool
 }
 
-func (sr *statusRecorder) WriteHeader(code int) {
-	sr.status = code
-	sr.ResponseWriter.WriteHeader(code)
+func (rw *redirectWriter) WriteHeader(code int) {
+	if code == http.StatusNotFound || code == http.StatusUnauthorized {
+		rw.redirected = true
+		rw.Header().Del("Content-Length")
+		http.Redirect(rw.ResponseWriter, rw.r, errorRedirectURL, http.StatusFound)
+		return
+	}
+	rw.ResponseWriter.WriteHeader(code)
+}
+
+func (rw *redirectWriter) Write(b []byte) (int, error) {
+	if rw.redirected {
+		return len(b), nil
+	}
+	return rw.ResponseWriter.Write(b)
+}
+
+func newServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           h,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		// Must exceed the slowest handler (status polls can take several seconds).
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	}
 }
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{
 		Level:     slog.LevelInfo,
 		AddSource: true,
@@ -47,24 +86,20 @@ func main() {
 	cfg, err := config.Load()
 	if err != nil {
 		logger.Error("Failed to load config", "error", err)
-		os.Exit(1)
+		return 1
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	goveeController := controller.NewGoveeController(logger)
 
+	var startErr atomic.Pointer[error]
 	go func() {
-		err := goveeController.Start()
-		if err != nil {
+		if err := goveeController.Start(); err != nil {
 			logger.Error("Failed to start controller", "error", err)
+			startErr.Store(&err)
 		}
-	}()
-
-	defer func() {
-		err := goveeController.Shutdown()
-		if err != nil {
-			logger.Error("Failed to shutdown controller", "error", err)
-		}
-		logger.Info("Controller shutdown complete")
 	}()
 
 	lightsHandler := &handlers.LightsHandler{
@@ -76,55 +111,91 @@ func main() {
 		Controller: goveeController.Controller,
 		Logger:     logger,
 		StartTime:  time.Now(),
+		StartError: func() error {
+			if e := startErr.Load(); e != nil {
+				return *e
+			}
+			return nil
+		},
 	}
 
 	loggingMiddleware := &middleware.LoggingMiddleware{Logger: logger}
 	metricsMiddleware := &middleware.MetricsMiddleware{}
+	auth := middleware.AuthMiddleware(cfg.BearerToken)
 
-	// API server mux (with auth and metrics middleware)
+	// Logging and metrics wrap auth so rejected requests are logged and counted too.
+	public := func(h http.HandlerFunc) http.Handler {
+		return loggingMiddleware.Middleware(metricsMiddleware.Middleware(h))
+	}
+	protected := func(h http.HandlerFunc) http.Handler {
+		return loggingMiddleware.Middleware(metricsMiddleware.Middleware(auth(h)))
+	}
+
+	// API server mux
 	apiMux := http.NewServeMux()
-	apiMux.Handle("/health", loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(healthHandler.Health))))
-	apiMux.Handle("/ready", loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(healthHandler.Health))))
-	apiMux.Handle("/live", loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(healthHandler.Health))))
-	apiMux.Handle("/lights/on", middleware.AuthMiddleware(cfg.BearerToken)(loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(lightsHandler.TurnOn)))))
-	apiMux.Handle("/lights/off", middleware.AuthMiddleware(cfg.BearerToken)(loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(lightsHandler.TurnOff)))))
-	apiMux.Handle("/lights/red", middleware.AuthMiddleware(cfg.BearerToken)(loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(lightsHandler.Red)))))
-	apiMux.Handle("/lights/yellow", middleware.AuthMiddleware(cfg.BearerToken)(loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(lightsHandler.Yellow)))))
-	apiMux.Handle("/lights/orange", middleware.AuthMiddleware(cfg.BearerToken)(loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(lightsHandler.Orange)))))
-	apiMux.Handle("/lights/dark-red", middleware.AuthMiddleware(cfg.BearerToken)(loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(lightsHandler.DarkRed)))))
-	apiMux.Handle("/lights/rgb", middleware.AuthMiddleware(cfg.BearerToken)(loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(lightsHandler.RGB)))))
-	apiMux.Handle("/lights/colortemp", middleware.AuthMiddleware(cfg.BearerToken)(loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(lightsHandler.ColorTemp)))))
-	apiMux.Handle("/lights/brightness", middleware.AuthMiddleware(cfg.BearerToken)(loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(lightsHandler.Brightness)))))
-	apiMux.Handle("/lights/status", middleware.AuthMiddleware(cfg.BearerToken)(loggingMiddleware.Middleware(metricsMiddleware.Middleware(http.HandlerFunc(lightsHandler.Status)))))
+	apiMux.Handle("/health", public(healthHandler.Health))
+	apiMux.Handle("/ready", public(healthHandler.Health))
+	apiMux.Handle("/live", public(healthHandler.Live))
+	apiMux.Handle("/lights/on", protected(lightsHandler.TurnOn))
+	apiMux.Handle("/lights/off", protected(lightsHandler.TurnOff))
+	apiMux.Handle("/lights/red", protected(lightsHandler.Red))
+	apiMux.Handle("/lights/yellow", protected(lightsHandler.Yellow))
+	apiMux.Handle("/lights/orange", protected(lightsHandler.Orange))
+	apiMux.Handle("/lights/dark-red", protected(lightsHandler.DarkRed))
+	apiMux.Handle("/lights/rgb", protected(lightsHandler.RGB))
+	apiMux.Handle("/lights/colortemp", protected(lightsHandler.ColorTemp))
+	apiMux.Handle("/lights/brightness", protected(lightsHandler.Brightness))
+	apiMux.Handle("/lights/status", protected(lightsHandler.Status))
 
 	// Metrics server mux (no auth, separate port)
 	metricsMux := http.NewServeMux()
 	metricsMux.Handle("/metrics", promhttp.Handler())
 
-	// Custom handler to redirect 404 and 401 to xkcd
+	// Redirect 404 and 401 to xkcd
 	apiHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		srw := &statusRecorder{ResponseWriter: w, status: 200}
-		apiMux.ServeHTTP(srw, r)
-		if srw.status == 404 || srw.status == 401 {
-			http.Redirect(w, r, "https://xkcd.com/random/", http.StatusFound)
-		}
+		apiMux.ServeHTTP(&redirectWriter{ResponseWriter: w, r: r}, r)
 	})
 
-	// Start metrics server in background
-	metricsAddr := fmt.Sprintf("%s:%s", cfg.Host, cfg.MetricsPort)
-	go func() {
-		logger.Info("Starting metrics server", "addr", metricsAddr)
-		if err := http.ListenAndServe(metricsAddr, metricsMux); err != nil {
-			logger.Error("Metrics server failed", "error", err)
-			os.Exit(1)
-		}
-	}()
+	metricsAddr := net.JoinHostPort(cfg.Host, cfg.MetricsPort)
+	apiAddr := net.JoinHostPort(cfg.Host, cfg.Port)
+	apiSrv := newServer(apiAddr, apiHandler)
+	metricsSrv := newServer(metricsAddr, metricsMux)
 
-	// Start main API server
-	apiAddr := fmt.Sprintf("%s:%s", cfg.Host, cfg.Port)
-	logger.Info("Starting API server", "addr", apiAddr, "metrics_addr", metricsAddr)
-	if err := http.ListenAndServe(apiAddr, apiHandler); err != nil {
-		logger.Error("API server failed", "error", err)
-		os.Exit(1)
+	serverErr := make(chan error, 2)
+	logger.Info("Starting servers", "addr", apiAddr, "metrics_addr", metricsAddr)
+	go func() { serverErr <- fmt.Errorf("metrics server: %w", metricsSrv.ListenAndServe()) }()
+	go func() { serverErr <- fmt.Errorf("api server: %w", apiSrv.ListenAndServe()) }()
+
+	exitCode := 0
+	select {
+	case <-ctx.Done():
+		logger.Info("Shutdown signal received")
+	case err := <-serverErr:
+		logger.Error("Server failed", "error", err)
+		exitCode = 1
 	}
+
+	// Stop accepting HTTP requests before shutting down the controller.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, srv := range []*http.Server{apiSrv, metricsSrv} {
+		if err := srv.Shutdown(shutdownCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("Server shutdown failed", "addr", srv.Addr, "error", err)
+		}
+	}
+
+	// Controller shutdown can block; don't let it hang the process.
+	done := make(chan error, 1)
+	go func() { done <- goveeController.Shutdown() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			logger.Error("Failed to shutdown controller", "error", err)
+		} else {
+			logger.Info("Controller shutdown complete")
+		}
+	case <-shutdownCtx.Done():
+		logger.Error("Timed out shutting down controller")
+	}
+	return exitCode
 }
